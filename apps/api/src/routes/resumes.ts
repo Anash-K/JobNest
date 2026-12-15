@@ -1,13 +1,28 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
+import { env } from '../config/env';
 import { paramId } from '../utils/params';
 import { asyncHandler } from '../middleware/error-handler';
 import { requireOwnership } from '../middleware/ownership';
 import { resumeUpload } from '../middleware/upload';
 import { ok } from '../utils/response';
-import { resumeService } from '../services/resume.service';
+import { resumeService, type ResumeFileContent } from '../services/resume.service';
 import { ValidationError } from '../utils/errors';
 
 const router: Router = Router();
+
+/** Build a Content-Disposition value with an ASCII fallback and a UTF-8 filename. */
+function contentDisposition(type: 'inline' | 'attachment', fileName: string): string {
+  const ascii = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
+  return `${type}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
+}
+
+function sendPdf(res: Response, file: ResumeFileContent, disposition: 'inline' | 'attachment'): void {
+  res.setHeader('Content-Type', file.mimeType);
+  res.setHeader('Content-Length', String(file.buffer.length));
+  res.setHeader('Content-Disposition', contentDisposition(disposition, file.fileName));
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.send(file.buffer);
+}
 
 /**
  * GET /api/v1/resumes
@@ -61,14 +76,21 @@ router.get(
 
 /**
  * GET /api/v1/resumes/:id/preview
- * Redirect to a short-lived signed URL for inline browser preview.
+ * Stream the PDF inline. The web app shows it in an iframe on another origin, so
+ * framing is allowed for the configured web origins only, on this response only.
  */
 router.get(
   '/:id/preview',
   requireOwnership('resume'),
   asyncHandler(async (req, res) => {
-    const signedUrl = await resumeService.getSignedUrl(paramId(req.params.id), req.user!.id, false);
-    res.redirect(302, signedUrl);
+    const file = await resumeService.getFile(paramId(req.params.id), req.user!.id);
+    res.removeHeader('X-Frame-Options');
+    res.setHeader(
+      'Content-Security-Policy',
+      `frame-ancestors 'self' ${env.CORS_ORIGIN.join(' ')}`,
+    );
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    sendPdf(res, file, 'inline');
   }),
 );
 
@@ -141,14 +163,14 @@ router.patch(
 
 /**
  * GET /api/v1/resumes/:id/download
- * Redirect to a short-lived signed URL that prompts a file download.
+ * Stream the PDF as a file download.
  */
 router.get(
   '/:id/download',
   requireOwnership('resume'),
   asyncHandler(async (req, res) => {
-    const signedUrl = await resumeService.getSignedUrl(paramId(req.params.id), req.user!.id, true);
-    res.redirect(302, signedUrl);
+    const file = await resumeService.getFile(paramId(req.params.id), req.user!.id);
+    sendPdf(res, file, 'attachment');
   }),
 );
 
