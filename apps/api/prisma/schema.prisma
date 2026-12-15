@@ -215,9 +215,20 @@ model Resume {
   applications     Application[]
   emailLogs        EmailLog[]
   generatedEmails  GeneratedEmail[]
+  file             ResumeFile?
 
   @@index([userId])
   @@index([originalResumeId])
+}
+
+/// PDF bytes for a Resume, kept in a separate table so that ordinary Resume
+/// queries never load the file. Deleted automatically with its Resume.
+model ResumeFile {
+  resumeId  String   @id
+  data      Bytes
+  createdAt DateTime @default(now())
+
+  resume    Resume   @relation(fields: [resumeId], references: [id], onDelete: Cascade)
 }
 
 model JobLead {

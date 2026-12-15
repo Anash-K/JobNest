@@ -1,13 +1,18 @@
 import { prisma } from '../lib/prisma';
 import { env } from '../config/env';
-import { supabase } from '../lib/supabase';
-import { NotFoundError, ValidationError, ExternalServiceError } from '../utils/errors';
+import { NotFoundError, ValidationError } from '../utils/errors';
 import { assertPdfBuffer } from '../utils/pdf';
 import type { Resume } from '../generated/prisma/client';
 
 export type ResumeDeleteResult = {
   deleted: boolean;
   archived: boolean;
+};
+
+export type ResumeFileContent = {
+  buffer: Buffer;
+  fileName: string;
+  mimeType: string;
 };
 
 /**
@@ -47,7 +52,11 @@ function sanitizeFileName(name: string): string {
   return /^\.+$/.test(sanitized) ? 'resume.pdf' : sanitized;
 }
 
-function getObjectKey(userId: string, resumeId: string, version: number, fileName: string): string {
+/**
+ * Logical path recorded on the Resume row. The bytes themselves live in ResumeFile;
+ * a non-empty filePath still marks the resume as fully uploaded.
+ */
+function getFilePath(userId: string, resumeId: string, version: number, fileName: string): string {
   return `users/${userId}/resumes/${resumeId}/v${version}/${sanitizeFileName(fileName)}`;
 }
 
@@ -81,7 +90,7 @@ export const resumeService = {
   async getById(id: string, userId: string): Promise<Resume> {
     const resume = await assertOwnership(id, userId);
     if (!resume.filePath) {
-      throw new NotFoundError('Resume', id); // It's still pending/uploading
+      throw new NotFoundError('Resume', id); // Incomplete upload
     }
     return resume;
   },
@@ -107,7 +116,8 @@ export const resumeService = {
   },
 
   /**
-   * Upload a new resume using Compensation-Based Consistency.
+   * Upload a new resume. The row and its PDF bytes are written in one transaction,
+   * so a failure never leaves a half-uploaded resume behind.
    */
   async upload(
     userId: string,
@@ -117,86 +127,52 @@ export const resumeService = {
   ): Promise<Resume> {
     validateUploadFile(file);
 
-    // 1. Transaction 1: Create pending record
-    const { created, shouldDefault } = await prisma.$transaction(async (tx) => {
+    return prisma.$transaction(async (tx) => {
       const activeCount = await tx.resume.count({
         where: { userId, archived: false, filePath: { not: '' } },
       });
       const makeDefault = isDefault || activeCount === 0;
 
-      const record = await tx.resume.create({
+      if (makeDefault) {
+        await tx.resume.updateMany({
+          where: { userId, isDefault: true },
+          data: { isDefault: false },
+        });
+      }
+
+      const created = await tx.resume.create({
         data: {
           userId,
           name,
           fileName: file.originalname,
-          filePath: '', // PENDING
+          filePath: '', // set below once the id is known
           fileSize: file.size,
           isDefault: makeDefault,
           version: 1,
           originalResumeId: null,
           archived: false,
+          file: { create: { data: new Uint8Array(file.buffer) } },
         },
       });
 
-      return { created: record, shouldDefault: makeDefault };
-    });
-
-    const objectKey = getObjectKey(userId, created.id, 1, file.originalname);
-
-    // 2. Upload to Supabase
-    const { error: uploadError } = await supabase.storage
-      .from(env.SUPABASE_RESUME_BUCKET)
-      .upload(objectKey, new Blob([new Uint8Array(file.buffer)], { type: 'application/pdf' }), {
-        contentType: 'application/pdf',
-        upsert: false, // Prevent accidental overwrite
-      });
-
-    if (uploadError) {
-      // Rollback database record
-      await prisma.resume.delete({ where: { id: created.id } }).catch(() => {});
-      console.error('[SUPABASE_UPLOAD_ERROR]', uploadError, (uploadError as any).cause || 'No cause provided');
-      throw new ExternalServiceError(`Failed to upload resume: ${uploadError.message}`);
-    }
-
-    // 3. Transaction 2: Finalize database
-    try {
-      const finalResume = await prisma.$transaction(async (tx) => {
-        if (shouldDefault) {
-          await tx.resume.updateMany({
-            where: { userId, isDefault: true, id: { not: created.id } },
-            data: { isDefault: false },
-          });
-          await tx.user.update({
-            where: { id: userId },
-            data: { defaultResumeId: created.id },
-          });
-        }
-
-        return tx.resume.update({
-          where: { id: created.id },
-          data: { filePath: objectKey },
+      if (makeDefault) {
+        await tx.user.update({
+          where: { id: userId },
+          data: { defaultResumeId: created.id },
         });
-      });
-      return finalResume;
-    } catch (dbError) {
-      // 4. Compensation: Remove orphaned object from Supabase
-      const { error: cleanupError } = await supabase.storage
-        .from(env.SUPABASE_RESUME_BUCKET)
-        .remove([objectKey]);
-        
-      if (cleanupError) {
-        console.error(`[ORPHAN_OBJECT] Cleanup failed for key: ${objectKey}. ResumeId: ${created.id}. Error:`, cleanupError);
       }
-      
-      // Attempt to clean up the pending record if possible
-      await prisma.resume.delete({ where: { id: created.id } }).catch(() => {});
-      
-      throw new Error('Database finalization failed after successful upload');
-    }
+
+      return tx.resume.update({
+        where: { id: created.id },
+        data: { filePath: getFilePath(userId, created.id, 1, file.originalname) },
+      });
+    });
   },
 
   /**
    * Replace an existing resume with a new version.
+   * Archives the old version (keeping its file for historical references) and
+   * creates a new child in the version chain, all in one transaction.
    */
   async replace(
     userId: string,
@@ -215,76 +191,43 @@ export const resumeService = {
     const nextVersion = existing.version + 1;
     const newName = name ?? existing.name;
 
-    // 1. Create pending new version
-    const created = await prisma.resume.create({
-      data: {
-        userId,
-        name: newName,
-        fileName: file.originalname,
-        filePath: '', // PENDING
-        fileSize: file.size,
-        isDefault: existing.isDefault,
-        version: nextVersion,
-        originalResumeId: rootId,
-        archived: false,
-      },
-    });
-
-    const objectKey = getObjectKey(userId, created.id, nextVersion, file.originalname);
-
-    // 2. Upload to Supabase
-    const { error: uploadError } = await supabase.storage
-      .from(env.SUPABASE_RESUME_BUCKET)
-      .upload(objectKey, new Blob([new Uint8Array(file.buffer)], { type: 'application/pdf' }), {
-        contentType: 'application/pdf',
-        upsert: false,
+    return prisma.$transaction(async (tx) => {
+      await tx.resume.update({
+        where: { id: existing.id },
+        data: { archived: true, isDefault: false },
       });
 
-    if (uploadError) {
-      await prisma.resume.delete({ where: { id: created.id } }).catch(() => {});
-      console.error('[SUPABASE_UPLOAD_ERROR]', uploadError, (uploadError as any).cause || 'No cause provided');
-      throw new ExternalServiceError(`Failed to upload resume: ${uploadError.message}`);
-    }
-
-    // 3. Finalize
-    try {
-      const finalResume = await prisma.$transaction(async (tx) => {
-        // Archive the existing one
-        await tx.resume.update({
-          where: { id: existing.id },
-          data: { archived: true, isDefault: false },
-        });
-
-        if (existing.isDefault) {
-          await tx.resume.updateMany({
-            where: { userId, isDefault: true, id: { not: created.id } },
-            data: { isDefault: false },
-          });
-          await tx.user.update({
-            where: { id: userId },
-            data: { defaultResumeId: created.id },
-          });
-        }
-
-        return tx.resume.update({
-          where: { id: created.id },
-          data: { filePath: objectKey },
-        });
+      const created = await tx.resume.create({
+        data: {
+          userId,
+          name: newName,
+          fileName: file.originalname,
+          filePath: '', // set below once the id is known
+          fileSize: file.size,
+          isDefault: existing.isDefault,
+          version: nextVersion,
+          originalResumeId: rootId,
+          archived: false,
+          file: { create: { data: new Uint8Array(file.buffer) } },
+        },
       });
 
-      return finalResume;
-    } catch (dbError) {
-      const { error: cleanupError } = await supabase.storage
-        .from(env.SUPABASE_RESUME_BUCKET)
-        .remove([objectKey]);
-        
-      if (cleanupError) {
-        console.error(`[ORPHAN_OBJECT] Cleanup failed for key: ${objectKey}. ResumeId: ${created.id}. Error:`, cleanupError);
+      if (existing.isDefault) {
+        await tx.resume.updateMany({
+          where: { userId, isDefault: true, id: { not: created.id } },
+          data: { isDefault: false },
+        });
+        await tx.user.update({
+          where: { id: userId },
+          data: { defaultResumeId: created.id },
+        });
       }
-      
-      await prisma.resume.delete({ where: { id: created.id } }).catch(() => {});
-      throw new Error('Database finalization failed after successful upload');
-    }
+
+      return tx.resume.update({
+        where: { id: created.id },
+        data: { filePath: getFilePath(userId, created.id, nextVersion, file.originalname) },
+      });
+    });
   },
 
   /**
@@ -298,7 +241,7 @@ export const resumeService = {
       where: {
         userId,
         OR: [{ id: rootId }, { originalResumeId: rootId }],
-        filePath: { not: '' } // Exclude pending
+        filePath: { not: '' }, // Exclude incomplete uploads
       },
       orderBy: { version: 'asc' },
     });
@@ -332,7 +275,7 @@ export const resumeService = {
 
   /**
    * Soft-delete (archive) a resume.
-   * The Supabase object is NOT deleted so that GeneratedEmails retain their references.
+   * The stored file is kept so that GeneratedEmails retain their references.
    */
   async archive(id: string, userId: string): Promise<Resume> {
     const resume = await this.getById(id, userId);
@@ -359,7 +302,8 @@ export const resumeService = {
 
   /**
    * Delete or archive a resume per domain rules:
-   * Archives when referenced; otherwise hard-deletes the row and Supabase object.
+   * Archives when referenced; otherwise hard-deletes the row, and its ResumeFile
+   * is removed by the ON DELETE CASCADE foreign key.
    */
   async delete(id: string, userId: string): Promise<ResumeDeleteResult> {
     const resume = await assertOwnership(id, userId);
@@ -372,7 +316,6 @@ export const resumeService = {
       return { deleted: false, archived: true };
     }
 
-    // Hard delete
     await prisma.$transaction(async (tx) => {
       if (resume.isDefault) {
         await tx.user.update({
@@ -383,54 +326,33 @@ export const resumeService = {
       await tx.resume.delete({ where: { id } });
     });
 
-    if (resume.filePath) {
-      const { error } = await supabase.storage
-        .from(env.SUPABASE_RESUME_BUCKET)
-        .remove([resume.filePath]);
-      
-      if (error) {
-        console.error(`[ORPHAN_OBJECT] Cleanup failed during delete for key: ${resume.filePath}. Error:`, error);
-      }
-    }
-
     return { deleted: true, archived: false };
   },
 
   /**
-   * Generate a signed URL for secure download/preview.
+   * Load the PDF bytes plus the metadata needed to serve them.
    */
-  async getSignedUrl(id: string, userId: string, download = false): Promise<string> {
+  async getFile(id: string, userId: string): Promise<ResumeFileContent> {
     const resume = await this.getById(id, userId);
-    
-    // Generate a short-lived signed URL (300 seconds)
-    const { data, error } = await supabase.storage
-      .from(env.SUPABASE_RESUME_BUCKET)
-      .createSignedUrl(resume.filePath, 300, {
-        download: download ? resume.fileName : false,
-      });
 
-    if (error || !data?.signedUrl) {
-      throw new ExternalServiceError('Failed to generate secure URL for resume');
+    const stored = await prisma.resumeFile.findUnique({ where: { resumeId: resume.id } });
+    if (!stored) {
+      // Resumes uploaded before files moved into Postgres have no stored bytes.
+      throw new NotFoundError('Resume file', id);
     }
 
-    return data.signedUrl;
+    return {
+      buffer: Buffer.from(stored.data),
+      fileName: resume.fileName,
+      mimeType: resume.mimeType,
+    };
   },
 
   /**
-   * Fetch the actual file buffer from Supabase Storage (e.g. for attaching to emails).
+   * Fetch the PDF bytes (e.g. for attaching to emails).
    */
   async getFileBuffer(id: string, userId: string): Promise<Buffer> {
-    const resume = await this.getById(id, userId);
-
-    const { data, error } = await supabase.storage
-      .from(env.SUPABASE_RESUME_BUCKET)
-      .download(resume.filePath);
-
-    if (error || !data) {
-      throw new ExternalServiceError(`Failed to download resume from storage: ${error?.message}`);
-    }
-
-    const arrayBuffer = await data.arrayBuffer();
-    return Buffer.from(arrayBuffer);
-  }
+    const { buffer } = await this.getFile(id, userId);
+    return buffer;
+  },
 };
