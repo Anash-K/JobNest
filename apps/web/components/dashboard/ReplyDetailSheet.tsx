@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { DraftHtmlPreview } from '@/components/build/DraftHtmlPreview';
+import { ReplyClassificationBadge } from './ReplyClassificationBadge';
 import { useMarkReplyRead, useReply } from '@/hooks/queries/use-replies';
 import { formatRelativeTime } from '@/lib/utils';
 import { PIPELINE_STATUS_LABELS } from '@jobhunter/shared';
@@ -40,12 +41,15 @@ export function ReplyDetailSheet({ replyId, onClose }: ReplyDetailSheetProps) {
                 {reply.jobLead.jobTitle ? ` · ${reply.jobLead.jobTitle}` : ''}
               </p>
             )}
-            {reply?.application && (
-              <Badge variant="outline" className="mt-2">
-                {PIPELINE_STATUS_LABELS[reply.application.status as keyof typeof PIPELINE_STATUS_LABELS] ??
-                  reply.application.status}
-              </Badge>
-            )}
+            <div className="mt-2 flex items-center gap-2">
+              {reply?.application && (
+                <Badge variant="outline">
+                  {PIPELINE_STATUS_LABELS[reply.application.status as keyof typeof PIPELINE_STATUS_LABELS] ??
+                    reply.application.status}
+                </Badge>
+              )}
+              <ReplyClassificationBadge classification={reply?.classification} />
+            </div>
           </div>
           <Button variant="ghost" size="sm" onClick={onClose}>
             <X className="h-4 w-4" />

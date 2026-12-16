@@ -4,6 +4,7 @@ import { asyncHandler } from '../middleware/error-handler';
 import { requireOwnership } from '../middleware/ownership';
 import { ok } from '../utils/response';
 import { replyService } from '../services/reply.service';
+import { gmailReplySyncService } from '../services/gmail-reply-sync.service';
 
 const router: Router = Router();
 
@@ -12,6 +13,15 @@ router.get(
   asyncHandler(async (req, res) => {
     const count = await replyService.unreadCount(req.user!.id);
     res.json(ok({ count }));
+  }),
+);
+
+/** Sync now: scan this user's Gmail for replies and update statuses, without waiting for the cron. */
+router.post(
+  '/sync',
+  asyncHandler(async (req, res) => {
+    const summary = await gmailReplySyncService.runForUser(req.user!.id);
+    res.json(ok(summary));
   }),
 );
 

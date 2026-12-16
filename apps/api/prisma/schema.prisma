@@ -27,6 +27,13 @@ enum PipelineStatus {
   NO_RESPONSE
 }
 
+/// What an inbound reply means, decided from its content by the reply-sync job.
+enum ReplyClassification {
+  REJECTION
+  INTERVIEW
+  GENERAL
+}
+
 enum EmailLogStatus {
   PENDING
   SENDING
@@ -437,6 +444,8 @@ model EmailReply {
   bodyPlainText  String?  @db.Text
   receivedAt     DateTime
   isRead         Boolean  @default(false)
+  /// Null until the sync job classifies it; older replies are backfilled on the next run.
+  classification ReplyClassification?
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
@@ -448,4 +457,5 @@ model EmailReply {
   @@index([userId, isRead])
   @@index([userId, receivedAt])
   @@index([gmailThreadId])
+  @@index([userId, classification])
 }

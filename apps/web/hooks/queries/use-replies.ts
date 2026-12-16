@@ -27,6 +27,20 @@ export function useReply(id: string) {
   });
 }
 
+/** Sync now: scans Gmail and may change reply, pipeline, application and lead data. */
+export function useSyncReplies() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: () => repliesApi.sync(),
+    onSuccess: () => {
+      for (const key of ['replies', 'pipeline', 'applications', 'leads', 'analytics']) {
+        void queryClient.invalidateQueries({ queryKey: [key] });
+      }
+    },
+  });
+}
+
 export function useMarkReplyRead() {
   const queryClient = useQueryClient();
 

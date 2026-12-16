@@ -6,7 +6,7 @@ import { gmailReplySyncService } from '../services/gmail-reply-sync.service';
 
 const router: Router = Router();
 
-/** Vercel Cron trigger (hourly) — see apps/api/vercel.json `crons`. GET-only per Vercel Cron's contract. */
+/** Vercel Cron trigger (daily) — see apps/api/vercel.json `crons`. GET-only per Vercel Cron's contract. Users can also sync on demand via POST /replies/sync. */
 router.get(
   '/gmail-reply-sync',
   requireCronSecret,

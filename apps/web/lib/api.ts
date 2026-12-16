@@ -218,8 +218,20 @@ export interface Paginated<T> {
   meta: { total: number; page: number; limit: number; totalPages: number; hasMore: boolean };
 }
 
+export type ReplyClassification = 'REJECTION' | 'INTERVIEW' | 'GENERAL';
+
+export interface ReplySyncSummary {
+  repliesFound: number;
+  rejectionsFound: number;
+  interviewsFound: number;
+  repliesClassified: number;
+  noResponseMarked: number;
+  errors: number;
+}
+
 export interface EmailReply {
   id: string;
+  classification?: ReplyClassification | null;
   senderEmail: string;
   senderName?: string | null;
   recipientEmail?: string | null;
@@ -540,6 +552,7 @@ export const repliesApi = {
   unreadCount: () => apiFetch<{ count: number }>('/replies/unread-count'),
   get: (id: string) => apiFetch<EmailReply>(`/replies/${id}`),
   markRead: (id: string) => apiFetch<EmailReply>(`/replies/${id}/read`, { method: 'PATCH' }),
+  sync: () => apiFetch<ReplySyncSummary>('/replies/sync', { method: 'POST' }),
 };
 
 // ─── Applications ────────────────────────────────────────────────────────────

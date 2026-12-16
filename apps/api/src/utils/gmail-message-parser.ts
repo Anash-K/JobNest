@@ -12,6 +12,7 @@ export interface GmailMessageResource {
   labelIds?: string[];
   payload?: GmailMessagePart;
   internalDate?: string;
+  snippet?: string;
 }
 
 export interface ParsedGmailMessage {
@@ -26,6 +27,10 @@ export interface ParsedGmailMessage {
   bodyHtml: string | null;
   bodyPlainText: string | null;
   isFromSentFolder: boolean;
+  /** Gmail's short plain-text preview of the body; present even in `format=metadata`. */
+  snippet: string | null;
+  /** When Gmail received the message (epoch ms), or null if absent. */
+  receivedAtMs: number | null;
 }
 
 function decodeBase64Url(data: string): string {
@@ -101,5 +106,7 @@ export function parseGmailMessage(message: GmailMessageResource): ParsedGmailMes
     bodyHtml: findBodyPart(message.payload, 'text/html'),
     bodyPlainText: findBodyPart(message.payload, 'text/plain'),
     isFromSentFolder: (message.labelIds ?? []).includes('SENT'),
+    snippet: message.snippet ?? null,
+    receivedAtMs: message.internalDate ? Number(message.internalDate) || null : null,
   };
 }
